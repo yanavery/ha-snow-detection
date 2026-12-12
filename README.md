@@ -15,3 +15,20 @@ It'll then report back to HA (**Home Assistant**) whether snow is present or not
 4. Source the `setenv.sh` file to setup your environment variables
 5. Run the app using `node index.js`
       or optionally use the `docker.sh` script to build Docker image + container
+
+
+## How Detection Works
+
+Each pixel inside the polygon counts as snow when its brightness is at least `SNOW_RELATIVE_BRIGHTNESS` times the scene's white level (the brightest 5% of the frame, i.e. the surrounding snow) and at least `SNOW_MIN_BRIGHTNESS`. Because the threshold follows the scene, the same values work in daylight, porch-lit night and IR night vision.
+
+Snow is reported when at least `SNOW_RATIO_THRESHOLD` of the polygon's pixels count as snow, and the reported state only changes after `SNOW_CONFIRMATION_CHECKS` consecutive checks agree.
+
+
+## Validating Threshold Changes
+
+With `SNAPSHOT_LOGGING_ENABLED="true"` the app saves every snapshot. To re-run detection over saved snapshots (no camera access, no HA update) and see what each one would have reported:
+
+```
+source setenv.sh
+SNAPSHOT_LOGGING_ENABLED=false node replay.js ./snapshots
+```

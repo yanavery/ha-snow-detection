@@ -18,12 +18,17 @@ export SNAPSHOT_URL_PASSWORD="<camera password>"
 # order matters (clockwise from top-left corner)
 export POLYGON_POINTS="[[438,324],[636,230],[650,250],[644,268],[468,390]]"
 
-# value between 0-255, LOWER value increases odds of a pixel considered as snow (based on brightness)
-export BRIGHTNESS_THRESHOLD="170"
-export BRIGHTNESS_THRESHOLD_IR="130"
+# a pixel counts as snow when its brightness is at least SNOW_RELATIVE_BRIGHTNESS x the scene's white level
+# (brightest 5% of the frame, i.e. the surrounding snow) AND at least SNOW_MIN_BRIGHTNESS (0-255)
+# being relative to the scene, the same values work in daylight, porch-lit night and IR night vision
+export SNOW_RELATIVE_BRIGHTNESS="0.6"
+export SNOW_MIN_BRIGHTNESS="90"
 
 # value between 0-1, the minimum ratio of bright pixels to total pixels in the observed area to consider snow presence
 export SNOW_RATIO_THRESHOLD="0.12"
+
+# number of consecutive checks that must agree before the reported snow state changes (filters out one-off readings)
+export SNOW_CONFIRMATION_CHECKS="2"
 
 # number of minutes to check for snow presence and update Home Assistant state
 export CHECK_INTERVAL_MINUTES=15

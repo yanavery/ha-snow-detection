@@ -1,9 +1,10 @@
 import sharp from  "sharp";
 import path from "path";
 import fs from "fs/promises";
+import { pathToFileURL } from "url";
 import DigestClient from "digest-fetch";
 
-const VERSION = "0.0.6";
+const VERSION = "0.0.7";
 
 // Application configuration
 const SNAPSHOT_LOGGING_ENABLED = process.env.SNAPSHOT_LOGGING_ENABLED === "true";
@@ -21,9 +22,18 @@ const SNAPSHOT_URL_PASSWORD = process.env.SNAPSHOT_URL_PASSWORD;
 const POLYGON_POINTS = JSON.parse(process.env.POLYGON_POINTS);
 
 // Snow detection thresholds
-const BRIGHTNESS_THRESHOLD = Number(process.env.BRIGHTNESS_THRESHOLD); // 0-255, used in color/daylight mode
-const BRIGHTNESS_THRESHOLD_IR = Number(process.env.BRIGHTNESS_THRESHOLD_IR); // 0-255, used when IR/night vision mode is detected
-const SNOW_RATIO_THRESHOLD = Number(process.env.SNOW_RATIO_THRESHOLD); // 0.12 = 12%
+// A pixel counts as snow when it is at least SNOW_RELATIVE_BRIGHTNESS times the scene's white level (the 95th
+// percentile brightness of the whole frame, i.e. the surrounding snow / brightest surfaces) AND at least
+// SNOW_MIN_BRIGHTNESS. Being relative, the same values work in daylight, porch-lit night and IR night vision.
+const SNOW_RELATIVE_BRIGHTNESS = Number(process.env.SNOW_RELATIVE_BRIGHTNESS ?? 0.6); // 0-1
+const SNOW_MIN_BRIGHTNESS = Number(process.env.SNOW_MIN_BRIGHTNESS ?? 90); // 0-255, guards against very dark scenes
+const SNOW_RATIO_THRESHOLD = Number(process.env.SNOW_RATIO_THRESHOLD ?? 0.12); // 0.12 = 12%
+
+// Number of consecutive checks that must agree before the reported state flips (filters out one-off readings)
+const SNOW_CONFIRMATION_CHECKS = Number(process.env.SNOW_CONFIRMATION_CHECKS ?? 2);
+
+// Percentile of the frame's brightness used as the scene's white level
+const WHITE_LEVEL_PERCENTILE = 0.95;
 
 // Home Assistant configuration
 const HA_URL = process.env.HA_URL;
@@ -106,49 +116,26 @@ async function createMaskImage(width, height) {
 }
 
 /**
- * Detect whether the camera is in IR/night-vision mode by checking if R≈G≈B
- * across pixels. IR cameras output near-identical channel values.
+ * Determine the scene's white level: the brightness reached by the brightest few percent of the frame.
+ * When snow is on the ground this is the snow around the observed area, whatever the lighting
+ * (daylight, porch light or IR night vision), so snow on the observed area is expected near this level.
  */
-async function detectIRMode(imgSnapshot) {
-  const { data: colorBuffer, info } = await imgSnapshot.clone().raw().toBuffer({ resolveWithObject: true });
+function calculateWhiteLevel(grayBuffer) {
+  const histogram = new Array(256).fill(0);
+  for (const gray of grayBuffer) histogram[gray]++;
 
-  // Single-channel output means the camera itself is in grayscale/IR mode
-  if (info.channels < 3) {
-    console.log(`IR mode detection: single-channel image => isIR=true`);
-    return true;
+  const target = grayBuffer.length * WHITE_LEVEL_PERCENTILE;
+  let cumulative = 0;
+  for (let level = 0; level < 256; level++) {
+    cumulative += histogram[level];
+    if (cumulative >= target) return level;
   }
-
-  // Count pixels with meaningful color. Check what fraction of pixels actually have channel
-  // differences above a per-pixel threshold — in a true IR image this is near 0%.
-  const pixelCount = info.width * info.height;
-  let coloredPixels = 0;
-  let totalLuminance = 0;
-
-  for (let i = 0; i < pixelCount; i++) {
-    const r = colorBuffer[i * info.channels];
-    const g = colorBuffer[i * info.channels + 1];
-    const b = colorBuffer[i * info.channels + 2];
-    const maxDiff = Math.max(Math.abs(r - g), Math.abs(g - b), Math.abs(r - b));
-    if (maxDiff > 20) coloredPixels++;
-    totalLuminance += (r + g + b) / 3;
-  }
-
-  const colorRatio = coloredPixels / pixelCount;
-
-  // Also treat dark/night scenes as IR-like even when the camera outputs color (e.g. porch-lit night).
-  // In those conditions the camera stays in color mode but snow only reaches ~130-180 brightness,
-  // well below the daytime threshold, so we fall back to BRIGHTNESS_THRESHOLD_IR.
-  const avgLuminance = totalLuminance / pixelCount;
-
-  const isIR = colorRatio < 0.02 || avgLuminance < 110;
-  console.log(`IR mode detection: colorRatio=${(colorRatio * 100).toFixed(2)}% avgLuminance=${avgLuminance.toFixed(1)} => isIR=${isIR}`);
-  return isIR;
+  return 255;
 }
 
-async function calculateBrightnessData(imgGrey, imgMask, width, height, brightnessThreshold) {
+async function calculateBrightnessData(grayBuffer, imgMask, width, height, brightnessThreshold) {
   console.log("Calculating brightness data");
 
-  const grayBuffer = await imgGrey.raw().toBuffer();
   const maskBuffer = await imgMask.raw().toBuffer();
 
   if (grayBuffer.length !== maskBuffer.length) {
@@ -252,6 +239,60 @@ async function updateHA(snowDetected) {
 }
 
 /**
+ * Analyze a snapshot for snow presence within the masked area (single reading, not yet confirmed)
+ */
+export async function analyzeSnapshot(imgSnaphot, timestamp) {
+  const metadata = await imgSnaphot.metadata();
+
+  const imgGrey = await createGreyscaleImage(imgSnaphot);
+  await saveImage(imgGrey.clone(), 'greyscale', timestamp);
+
+  const imgMask = await createMaskImage(metadata.width, metadata.height);
+  await saveImage(imgMask.clone(), 'mask', timestamp);
+
+  const grayBuffer = await imgGrey.clone().raw().toBuffer();
+
+  const whiteLevel = calculateWhiteLevel(grayBuffer);
+  const effectiveThreshold = Math.max(SNOW_MIN_BRIGHTNESS, Math.round(whiteLevel * SNOW_RELATIVE_BRIGHTNESS));
+  console.log(`Scene white level=${whiteLevel} ===> snow brightness threshold=${effectiveThreshold}`);
+
+  const brightData = await calculateBrightnessData(
+    grayBuffer,
+    imgMask,
+    metadata.width,
+    metadata.height,
+    effectiveThreshold
+  );
+  await saveImage(brightData.imgBright.clone(), "bright", timestamp);
+
+  const ratio = brightData.totalWithinMask > 0 ? brightData.brightWithinMask / brightData.totalWithinMask : 0;
+  const snowDetected = ratio >= SNOW_RATIO_THRESHOLD;
+
+  console.log(`Pixel count total='${brightData.grandTotal}' totalWithinMask='${brightData.totalWithinMask}' brightWithinMask=${brightData.brightWithinMask} ratio='${ratio.toFixed(4)}'`);
+  console.log(`Bright pixel threshold='${SNOW_RATIO_THRESHOLD}' ===> snowDetected = ${snowDetected}`);
+
+  return { whiteLevel, effectiveThreshold, ratio, snowDetected };
+}
+
+/**
+ * Only flip the reported state once SNOW_CONFIRMATION_CHECKS consecutive readings agree on the new state
+ */
+let confirmedSnow = false;
+let disagreeingChecks = 0;
+
+export function confirmSnow(snowDetected) {
+  if (snowDetected === confirmedSnow) {
+    disagreeingChecks = 0;
+  } else if (++disagreeingChecks >= SNOW_CONFIRMATION_CHECKS) {
+    confirmedSnow = snowDetected;
+    disagreeingChecks = 0;
+  }
+
+  console.log(`Confirmation: reading=${snowDetected} (${disagreeingChecks}/${SNOW_CONFIRMATION_CHECKS} towards change) ===> confirmedSnow = ${confirmedSnow}`);
+  return confirmedSnow;
+}
+
+/**
  * Check for snow in the masked image and update Home Assistant with result
  */
 async function checkSnow() {
@@ -263,34 +304,9 @@ async function checkSnow() {
     const imgSnaphot = await retrieveSnapshot();
     await saveImage(imgSnaphot.clone(), 'snapshot', timestamp);
 
-    const metadata = await imgSnaphot.metadata();
+    const { snowDetected } = await analyzeSnapshot(imgSnaphot, timestamp);
 
-    const imgGrey = await createGreyscaleImage(imgSnaphot);
-    await saveImage(imgGrey.clone(), 'greyscale', timestamp);
-
-    const imgMask = await createMaskImage(metadata.width, metadata.height);
-    await saveImage(imgMask.clone(), 'mask', timestamp);
-
-    const irMode = await detectIRMode(imgSnaphot);
-    const effectiveThreshold = irMode ? BRIGHTNESS_THRESHOLD_IR : BRIGHTNESS_THRESHOLD;
-    console.log(`Using ${irMode ? 'IR' : 'color'} mode brightness threshold: ${effectiveThreshold}`);
-
-    const brightData = await calculateBrightnessData(
-      imgGrey,
-      imgMask,
-      metadata.width,
-      metadata.height,
-      effectiveThreshold
-    );
-    await saveImage(brightData.imgBright.clone(), "bright", timestamp);
-
-    const ratio = brightData.totalWithinMask > 0 ? brightData.brightWithinMask / brightData.totalWithinMask : 0;
-    const snowDetected = ratio >= SNOW_RATIO_THRESHOLD;
-
-    console.log(`Pixel count total='${brightData.grandTotal}' totalWithinMask='${brightData.totalWithinMask}' brightWithinMask=${brightData.brightWithinMask} ratio='${ratio.toFixed(4)}'`);
-    console.log(`Bright pixel threshold='${SNOW_RATIO_THRESHOLD}' ===> snowDetected = ${snowDetected}`);
-
-    await updateHA(snowDetected);
+    await updateHA(confirmSnow(snowDetected));
   } catch (err) {
     console.error("checkSnow failed:", err.message);
   }
@@ -301,7 +317,7 @@ async function checkSnow() {
 async function main() {
   console.log(`Snow Detection v${VERSION} starting ...`);
   console.log(`Snow presence will be checked every ${CHECK_INTERVAL_MINUTES} minute(s)`);
-  console.log(`Brightness threshold: ${BRIGHTNESS_THRESHOLD} (color) / ${BRIGHTNESS_THRESHOLD_IR} (IR), Snow ratio threshold: ${SNOW_RATIO_THRESHOLD}`);
+  console.log(`Snow brightness: ${SNOW_RELATIVE_BRIGHTNESS} x scene white level (min ${SNOW_MIN_BRIGHTNESS}), Snow ratio threshold: ${SNOW_RATIO_THRESHOLD}, Confirmation checks: ${SNOW_CONFIRMATION_CHECKS}`);
   console.log(`Polygon points: ${JSON.stringify(POLYGON_POINTS)}`);
 
   await createSnapshotFolder();
@@ -310,4 +326,7 @@ async function main() {
   setInterval(checkSnow, CHECK_INTERVAL_MINUTES * 60 * 1000);
 }
 
-main();
+// Only start the polling loop when run directly (not when imported, e.g. by replay.js)
+if (import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main();
+}

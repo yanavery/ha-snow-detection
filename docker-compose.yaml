@@ -16,8 +16,10 @@ services:
       SNAPSHOT_URL_USERNAME: "<camera_username>"
       SNAPSHOT_URL_PASSWORD: "<camera_password>"
       POLYGON_POINTS: "[[438,324],[636,230],[650,250],[644,268],[468,390]]"
-      BRIGHTNESS_THRESHOLD: 100
+      SNOW_RELATIVE_BRIGHTNESS: 0.6
+      SNOW_MIN_BRIGHTNESS: 90
       SNOW_RATIO_THRESHOLD: 0.12
+      SNOW_CONFIRMATION_CHECKS: 2
       CHECK_INTERVAL_MINUTES: 15
       HA_URL: "http://<home_assistant_url>:8123"
       HA_TOKEN: "<home_assistant_long_lived_access_token>"
