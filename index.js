@@ -122,6 +122,7 @@ async function detectIRMode(imgSnapshot) {
   // differences above a per-pixel threshold — in a true IR image this is near 0%.
   const pixelCount = info.width * info.height;
   let coloredPixels = 0;
+  let totalLuminance = 0;
 
   for (let i = 0; i < pixelCount; i++) {
     const r = colorBuffer[i * info.channels];
@@ -129,11 +130,18 @@ async function detectIRMode(imgSnapshot) {
     const b = colorBuffer[i * info.channels + 2];
     const maxDiff = Math.max(Math.abs(r - g), Math.abs(g - b), Math.abs(r - b));
     if (maxDiff > 20) coloredPixels++;
+    totalLuminance += (r + g + b) / 3;
   }
 
   const colorRatio = coloredPixels / pixelCount;
-  const isIR = colorRatio < 0.02; // less than 2% of pixels have meaningful color
-  console.log(`IR mode detection: colorRatio=${(colorRatio * 100).toFixed(2)}% => isIR=${isIR}`);
+
+  // Also treat dark/night scenes as IR-like even when the camera outputs color (e.g. porch-lit night).
+  // In those conditions the camera stays in color mode but snow only reaches ~130-180 brightness,
+  // well below the daytime threshold, so we fall back to BRIGHTNESS_THRESHOLD_IR.
+  const avgLuminance = totalLuminance / pixelCount;
+
+  const isIR = colorRatio < 0.02 || avgLuminance < 110;
+  console.log(`IR mode detection: colorRatio=${(colorRatio * 100).toFixed(2)}% avgLuminance=${avgLuminance.toFixed(1)} => isIR=${isIR}`);
   return isIR;
 }
 
