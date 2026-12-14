@@ -21,7 +21,7 @@ It'll then report back to HA (**Home Assistant**) whether snow is present or not
 
 Each pixel inside the polygon counts as snow when its brightness is at least `SNOW_RELATIVE_BRIGHTNESS` times the scene's white level (the brightest 5% of the frame, i.e. the surrounding snow) and at least `SNOW_MIN_BRIGHTNESS`. Because the threshold follows the scene, the same values work in daylight, porch-lit night and IR night vision.
 
-Snow is reported when at least `SNOW_RATIO_THRESHOLD` of the polygon's pixels count as snow, and the reported state only changes after `SNOW_CONFIRMATION_CHECKS` consecutive checks agree.
+Snow is reported when at least `SNOW_RATIO_THRESHOLD` of the polygon's pixels count as snow and, if `SNOW_REFERENCE_POLYGON_POINTS` is set, the median brightness of that reference area (open ground beside the observed area, which gets snow whenever it does) is at least `SNOW_REFERENCE_MIN_RATIO` times the observed area's median. Snow on the observed area can't be brighter than the snow next to it, whereas a wet surface reflecting the sky is brighter than bare ground, and the reported state only changes after `SNOW_CONFIRMATION_CHECKS` consecutive checks agree.
 
 
 ## Validating Threshold Changes

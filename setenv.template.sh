@@ -24,6 +24,12 @@ export POLYGON_POINTS="[[438,324],[636,230],[650,250],[644,268],[468,390]]"
 export SNOW_RELATIVE_BRIGHTNESS="0.6"
 export SNOW_MIN_BRIGHTNESS="90"
 
+# optional polygon over open ground next to the observed area that gets snow whenever the observed area does (gravel bed
+# between planters and mat); snow is only reported when its median brightness is >= SNOW_REFERENCE_MIN_RATIO x the
+# observed area's median, which rejects a wet mat reflecting the sky while the ground around it is bare (unset to disable)
+export SNOW_REFERENCE_POLYGON_POINTS="[[445,275],[600,220],[600,234],[445,292]]"
+export SNOW_REFERENCE_MIN_RATIO="1.0"
+
 # value between 0-1, the minimum ratio of bright pixels to total pixels in the observed area to consider snow presence
 export SNOW_RATIO_THRESHOLD="0.12"
 

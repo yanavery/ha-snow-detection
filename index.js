@@ -4,7 +4,7 @@ import fs from "fs/promises";
 import { pathToFileURL } from "url";
 import DigestClient from "digest-fetch";
 
-const VERSION = "0.0.7";
+const VERSION = "0.0.8";
 
 // Application configuration
 const SNAPSHOT_LOGGING_ENABLED = process.env.SNAPSHOT_LOGGING_ENABLED === "true";
@@ -29,6 +29,13 @@ const SNOW_RELATIVE_BRIGHTNESS = Number(process.env.SNOW_RELATIVE_BRIGHTNESS ?? 
 const SNOW_MIN_BRIGHTNESS = Number(process.env.SNOW_MIN_BRIGHTNESS ?? 90); // 0-255, guards against very dark scenes
 const SNOW_RATIO_THRESHOLD = Number(process.env.SNOW_RATIO_THRESHOLD ?? 0.12); // 0.12 = 12%
 
+// Optional polygon over open ground next to the observed area that gets snow whenever the observed area does
+// (e.g. the gravel bed beside the mat). Snow is only reported when this area's median brightness is at least
+// SNOW_REFERENCE_MIN_RATIO times the observed area's median: snow on the observed area can't be brighter than the
+// snow next to it, whereas a wet surface reflecting the sky is brighter than bare ground. Leave unset to disable.
+const SNOW_REFERENCE_POLYGON_POINTS = process.env.SNOW_REFERENCE_POLYGON_POINTS ? JSON.parse(process.env.SNOW_REFERENCE_POLYGON_POINTS) : null;
+const SNOW_REFERENCE_MIN_RATIO = Number(process.env.SNOW_REFERENCE_MIN_RATIO ?? 1.0);
+
 // Number of consecutive checks that must agree before the reported state flips (filters out one-off readings)
 const SNOW_CONFIRMATION_CHECKS = Number(process.env.SNOW_CONFIRMATION_CHECKS ?? 2);
 
@@ -46,8 +53,8 @@ const CHECK_INTERVAL_MINUTES = process.env.CHECK_INTERVAL_MINUTES;
 /**
  * Build SVG polygon mask
  */
-function buildMaskSVG(width, height) {
-  const pointsStr = POLYGON_POINTS.map(p => `${p[0]},${p[1]}`).join(" ");
+function buildMaskSVG(width, height, points) {
+  const pointsStr = points.map(p => `${p[0]},${p[1]}`).join(" ");
   return `
     <svg width="${width}" height="${height}">
       <polygon points="${pointsStr}" fill="white"/>
@@ -107,12 +114,33 @@ async function saveImage(img, type, timestamp) {
 /**
  * Create mask image from polygon points
  */
-async function createMaskImage(width, height) {
+async function createMaskImage(width, height, points) {
   console.log(`Creating ${width}x${height} mask image from polygon points`);
 
-  return sharp(Buffer.from(buildMaskSVG(width, height)))
+  return sharp(Buffer.from(buildMaskSVG(width, height, points)))
     .resize(width, height)
     .grayscale();
+}
+
+/**
+ * Median brightness of the pixels inside the given mask
+ */
+function calculateMedianBrightness(grayBuffer, maskBuffer) {
+  const histogram = new Array(256).fill(0);
+  let count = 0;
+  for (let i = 0; i < grayBuffer.length; i++) {
+    if (maskBuffer[i] > 0) {
+      histogram[grayBuffer[i]]++;
+      count++;
+    }
+  }
+
+  let cumulative = 0;
+  for (let level = 0; level < 256; level++) {
+    cumulative += histogram[level];
+    if (cumulative >= count / 2) return level;
+  }
+  return 255;
 }
 
 /**
@@ -247,7 +275,7 @@ export async function analyzeSnapshot(imgSnaphot, timestamp) {
   const imgGrey = await createGreyscaleImage(imgSnaphot);
   await saveImage(imgGrey.clone(), 'greyscale', timestamp);
 
-  const imgMask = await createMaskImage(metadata.width, metadata.height);
+  const imgMask = await createMaskImage(metadata.width, metadata.height, POLYGON_POINTS);
   await saveImage(imgMask.clone(), 'mask', timestamp);
 
   const grayBuffer = await imgGrey.clone().raw().toBuffer();
@@ -266,12 +294,21 @@ export async function analyzeSnapshot(imgSnaphot, timestamp) {
   await saveImage(brightData.imgBright.clone(), "bright", timestamp);
 
   const ratio = brightData.totalWithinMask > 0 ? brightData.brightWithinMask / brightData.totalWithinMask : 0;
-  const snowDetected = ratio >= SNOW_RATIO_THRESHOLD;
-
   console.log(`Pixel count total='${brightData.grandTotal}' totalWithinMask='${brightData.totalWithinMask}' brightWithinMask=${brightData.brightWithinMask} ratio='${ratio.toFixed(4)}'`);
+
+  let referenceRatio = null;
+  if (SNOW_REFERENCE_POLYGON_POINTS) {
+    const imgReferenceMask = await createMaskImage(metadata.width, metadata.height, SNOW_REFERENCE_POLYGON_POINTS);
+    const observedMedian = calculateMedianBrightness(grayBuffer, await imgMask.clone().raw().toBuffer());
+    const referenceMedian = calculateMedianBrightness(grayBuffer, await imgReferenceMask.raw().toBuffer());
+    referenceRatio = referenceMedian / Math.max(observedMedian, 1);
+    console.log(`Reference area median=${referenceMedian} observed area median=${observedMedian} ===> referenceRatio='${referenceRatio.toFixed(2)}' (min ${SNOW_REFERENCE_MIN_RATIO})`);
+  }
+
+  const snowDetected = ratio >= SNOW_RATIO_THRESHOLD && (referenceRatio === null || referenceRatio >= SNOW_REFERENCE_MIN_RATIO);
   console.log(`Bright pixel threshold='${SNOW_RATIO_THRESHOLD}' ===> snowDetected = ${snowDetected}`);
 
-  return { whiteLevel, effectiveThreshold, ratio, snowDetected };
+  return { whiteLevel, effectiveThreshold, ratio, referenceRatio, snowDetected };
 }
 
 /**
@@ -319,6 +356,7 @@ async function main() {
   console.log(`Snow presence will be checked every ${CHECK_INTERVAL_MINUTES} minute(s)`);
   console.log(`Snow brightness: ${SNOW_RELATIVE_BRIGHTNESS} x scene white level (min ${SNOW_MIN_BRIGHTNESS}), Snow ratio threshold: ${SNOW_RATIO_THRESHOLD}, Confirmation checks: ${SNOW_CONFIRMATION_CHECKS}`);
   console.log(`Polygon points: ${JSON.stringify(POLYGON_POINTS)}`);
+  console.log(`Reference polygon points: ${SNOW_REFERENCE_POLYGON_POINTS ? JSON.stringify(SNOW_REFERENCE_POLYGON_POINTS) : "none (reference check disabled)"}, min ratio: ${SNOW_REFERENCE_MIN_RATIO}`);
 
   await createSnapshotFolder();
   await checkSnow();
