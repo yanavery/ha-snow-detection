@@ -28,9 +28,9 @@ for (const file of files) {
 
 console.log = log;
 
-console.log("timestamp                  white  thresh   ratio  refRatio  reading  confirmed");
+console.log("timestamp                  white  thresh   ratio  blueShift  reading  confirmed");
 for (const r of results) {
   console.log(
-    `${r.timestamp.padEnd(26)} ${String(r.whiteLevel).padStart(5)} ${String(r.effectiveThreshold).padStart(7)} ${r.ratio.toFixed(4).padStart(7)}  ${(r.referenceRatio === null ? "-" : r.referenceRatio.toFixed(2)).padStart(8)}  ${String(r.snowDetected).padEnd(7)}  ${r.confirmed ? "ON" : "off"}`
+    `${r.timestamp.padEnd(26)} ${String(r.whiteLevel).padStart(5)} ${String(r.effectiveThreshold).padStart(7)} ${r.ratio.toFixed(4).padStart(7)}  ${(r.blueShift === null ? "-" : r.blueShift.toFixed(3)).padStart(9)}  ${String(r.snowDetected).padEnd(7)}  ${r.confirmed ? "ON" : "off"}`
   );
 }

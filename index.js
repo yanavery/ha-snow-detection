@@ -4,7 +4,7 @@ import fs from "fs/promises";
 import { pathToFileURL } from "url";
 import DigestClient from "digest-fetch";
 
-const VERSION = "0.0.8";
+const VERSION = "0.0.9";
 
 // Application configuration
 const SNAPSHOT_LOGGING_ENABLED = process.env.SNAPSHOT_LOGGING_ENABLED === "true";
@@ -29,12 +29,12 @@ const SNOW_RELATIVE_BRIGHTNESS = Number(process.env.SNOW_RELATIVE_BRIGHTNESS ?? 
 const SNOW_MIN_BRIGHTNESS = Number(process.env.SNOW_MIN_BRIGHTNESS ?? 90); // 0-255, guards against very dark scenes
 const SNOW_RATIO_THRESHOLD = Number(process.env.SNOW_RATIO_THRESHOLD ?? 0.12); // 0.12 = 12%
 
-// Optional polygon over open ground next to the observed area that gets snow whenever the observed area does
-// (e.g. the gravel bed beside the mat). Snow is only reported when this area's median brightness is at least
-// SNOW_REFERENCE_MIN_RATIO times the observed area's median: snow on the observed area can't be brighter than the
-// snow next to it, whereas a wet surface reflecting the sky is brighter than bare ground. Leave unset to disable.
+// Optional polygon over open ground next to the observed area, under the same sky (e.g. the gravel bed beside the
+// mat). Snow is only reported when the observed area is not bluer than this area by more than
+// SNOW_REFERENCE_MAX_BLUE_SHIFT: snow takes the colour of the light falling on both areas, whereas a wet surface
+// mirrors the sky and turns markedly bluer. Colourless (IR) frames always pass. Leave unset to disable.
 const SNOW_REFERENCE_POLYGON_POINTS = process.env.SNOW_REFERENCE_POLYGON_POINTS ? JSON.parse(process.env.SNOW_REFERENCE_POLYGON_POINTS) : null;
-const SNOW_REFERENCE_MIN_RATIO = Number(process.env.SNOW_REFERENCE_MIN_RATIO ?? 1.0);
+const SNOW_REFERENCE_MAX_BLUE_SHIFT = Number(process.env.SNOW_REFERENCE_MAX_BLUE_SHIFT ?? 0.10);
 
 // Number of consecutive checks that must agree before the reported state flips (filters out one-off readings)
 const SNOW_CONFIRMATION_CHECKS = Number(process.env.SNOW_CONFIRMATION_CHECKS ?? 2);
@@ -123,24 +123,24 @@ async function createMaskImage(width, height, points) {
 }
 
 /**
- * Median brightness of the pixels inside the given mask
+ * Average blue tint of the pixels inside the given mask: (blue - red) relative to the pixel's brightness.
+ * 0 for neutral (and IR) pixels, positive when bluish, negative when warm.
  */
-function calculateMedianBrightness(grayBuffer, maskBuffer) {
-  const histogram = new Array(256).fill(0);
+function calculateBlueTint(colorBuffer, channels, maskBuffer) {
+  if (channels < 3) return 0;
+
+  let total = 0;
   let count = 0;
-  for (let i = 0; i < grayBuffer.length; i++) {
+  for (let i = 0; i < maskBuffer.length; i++) {
     if (maskBuffer[i] > 0) {
-      histogram[grayBuffer[i]]++;
+      const r = colorBuffer[i * channels];
+      const g = colorBuffer[i * channels + 1];
+      const b = colorBuffer[i * channels + 2];
+      total += (b - r) / Math.max((r + g + b) / 3, 1);
       count++;
     }
   }
-
-  let cumulative = 0;
-  for (let level = 0; level < 256; level++) {
-    cumulative += histogram[level];
-    if (cumulative >= count / 2) return level;
-  }
-  return 255;
+  return count > 0 ? total / count : 0;
 }
 
 /**
@@ -296,19 +296,20 @@ export async function analyzeSnapshot(imgSnaphot, timestamp) {
   const ratio = brightData.totalWithinMask > 0 ? brightData.brightWithinMask / brightData.totalWithinMask : 0;
   console.log(`Pixel count total='${brightData.grandTotal}' totalWithinMask='${brightData.totalWithinMask}' brightWithinMask=${brightData.brightWithinMask} ratio='${ratio.toFixed(4)}'`);
 
-  let referenceRatio = null;
+  let blueShift = null;
   if (SNOW_REFERENCE_POLYGON_POINTS) {
+    const { data: colorBuffer, info } = await imgSnaphot.clone().removeAlpha().raw().toBuffer({ resolveWithObject: true });
     const imgReferenceMask = await createMaskImage(metadata.width, metadata.height, SNOW_REFERENCE_POLYGON_POINTS);
-    const observedMedian = calculateMedianBrightness(grayBuffer, await imgMask.clone().raw().toBuffer());
-    const referenceMedian = calculateMedianBrightness(grayBuffer, await imgReferenceMask.raw().toBuffer());
-    referenceRatio = referenceMedian / Math.max(observedMedian, 1);
-    console.log(`Reference area median=${referenceMedian} observed area median=${observedMedian} ===> referenceRatio='${referenceRatio.toFixed(2)}' (min ${SNOW_REFERENCE_MIN_RATIO})`);
+    const observedTint = calculateBlueTint(colorBuffer, info.channels, await imgMask.clone().raw().toBuffer());
+    const referenceTint = calculateBlueTint(colorBuffer, info.channels, await imgReferenceMask.raw().toBuffer());
+    blueShift = observedTint - referenceTint;
+    console.log(`Observed area tint=${observedTint.toFixed(3)} reference area tint=${referenceTint.toFixed(3)} ===> blueShift='${blueShift.toFixed(3)}' (max ${SNOW_REFERENCE_MAX_BLUE_SHIFT})`);
   }
 
-  const snowDetected = ratio >= SNOW_RATIO_THRESHOLD && (referenceRatio === null || referenceRatio >= SNOW_REFERENCE_MIN_RATIO);
+  const snowDetected = ratio >= SNOW_RATIO_THRESHOLD && (blueShift === null || blueShift <= SNOW_REFERENCE_MAX_BLUE_SHIFT);
   console.log(`Bright pixel threshold='${SNOW_RATIO_THRESHOLD}' ===> snowDetected = ${snowDetected}`);
 
-  return { whiteLevel, effectiveThreshold, ratio, referenceRatio, snowDetected };
+  return { whiteLevel, effectiveThreshold, ratio, blueShift, snowDetected };
 }
 
 /**
@@ -356,7 +357,7 @@ async function main() {
   console.log(`Snow presence will be checked every ${CHECK_INTERVAL_MINUTES} minute(s)`);
   console.log(`Snow brightness: ${SNOW_RELATIVE_BRIGHTNESS} x scene white level (min ${SNOW_MIN_BRIGHTNESS}), Snow ratio threshold: ${SNOW_RATIO_THRESHOLD}, Confirmation checks: ${SNOW_CONFIRMATION_CHECKS}`);
   console.log(`Polygon points: ${JSON.stringify(POLYGON_POINTS)}`);
-  console.log(`Reference polygon points: ${SNOW_REFERENCE_POLYGON_POINTS ? JSON.stringify(SNOW_REFERENCE_POLYGON_POINTS) : "none (reference check disabled)"}, min ratio: ${SNOW_REFERENCE_MIN_RATIO}`);
+  console.log(`Reference polygon points: ${SNOW_REFERENCE_POLYGON_POINTS ? JSON.stringify(SNOW_REFERENCE_POLYGON_POINTS) : "none (reference check disabled)"}, max blue shift: ${SNOW_REFERENCE_MAX_BLUE_SHIFT}`);
 
   await createSnapshotFolder();
   await checkSnow();
